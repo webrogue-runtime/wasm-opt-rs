@@ -1,8 +1,11 @@
 use cxx_build::CFG;
+use std::collections::HashSet;
 use std::fmt::Write as FmtWrite;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::iter::once;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 /// Binaryen vendors a subset of LLVM. Rename its namespace and its `extern "C"`
 /// entry points so that they cannot clash with an LLVM that the final binary
@@ -119,13 +122,61 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    builder
-        .file(wasm_opt_main_shim)
-        .files(src_files)
-        .file(wasm_opt_src)
-        .file(wasm_intrinsics_src);
+    builder.file(wasm_opt_main_shim);
 
-    builder.files(&llvm_files);
+    let sources_txt = include_str!("sources.txt");
+
+    let mut sources_output = if sources_txt.is_empty() {
+        Some(std::fs::File::create(manifest_dir.join("sources.txt"))?)
+    } else {
+        None
+    };
+
+    let included_sources = sources_txt
+        .split("\n")
+        .map(|line| line.replace("\r", ""))
+        .collect::<HashSet<_>>();
+
+    for file in src_files
+        .iter()
+        .chain(once(&wasm_opt_src))
+        .chain(once(&wasm_intrinsics_src))
+        .chain(llvm_files.iter())
+    {
+        let key = [
+            ("OUT_DIR", PathBuf::from_str(&std::env::var("OUT_DIR")?)?),
+            ("BINARYEN_DIR", binaryen_dir.clone()),
+        ]
+        .iter()
+        .filter_map(|(maybe_base, maybe_base_dir)| {
+            Some(
+                once(maybe_base.to_string())
+                    .chain(
+                        file.strip_prefix(&maybe_base_dir)
+                            .ok()?
+                            .components()
+                            .map(|part| part.as_os_str().to_string_lossy().to_string()),
+                    )
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            )
+        })
+        .next()
+        .unwrap();
+
+        if included_sources.contains(&key) {
+            builder.file(file);
+        }
+
+        if let Some(sources_output) = &mut sources_output {
+            sources_output.write(&(key + "\n").into_bytes())?;
+        }
+    }
+
+    if let Some(sources_output) = sources_output {
+        drop(sources_output);
+        anyhow::bail!("regenerated sources.txt, try now")
+    }
 
     builder.compile("wasm-opt-cc");
 
